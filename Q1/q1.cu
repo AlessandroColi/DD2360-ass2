@@ -8,15 +8,6 @@
 #define BLOCK_SIZE 256
 #define MAX_COUNT 127
 
-#define CUDA_CHECK(call) \
-{ \
-    cudaError_t error = call; \
-    if (error != cudaSuccess) { \
-        printf("CUDA Error: %s at %s:%d\n", cudaGetErrorString(error), __FILE__, __LINE__); \
-        exit(1); \
-    } \
-}
-
 __global__ void histogram_kernel(unsigned int *input, unsigned int *bins,
                                  unsigned int num_elements,
                                  unsigned int num_bins) {
@@ -133,12 +124,12 @@ int main(int argc, char **argv) {
     double cpu_end = get_time();
     printf("CPU time: %f ms\n", (cpu_end - cpu_start) * 1000);
 
-    CUDA_CHECK(cudaMalloc(&deviceInput, inputLength * sizeof(unsigned int)));
-    CUDA_CHECK(cudaMalloc(&deviceBins, NUM_BINS * sizeof(unsigned int)));
+    cudaMalloc(&deviceInput, inputLength * sizeof(unsigned int));
+    cudaMalloc(&deviceBins, NUM_BINS * sizeof(unsigned int));
 
-    CUDA_CHECK(cudaMemcpy(deviceInput, hostInput, inputLength * sizeof(unsigned int), cudaMemcpyHostToDevice));
+    cudaMemcpy(deviceInput, hostInput, inputLength * sizeof(unsigned int), cudaMemcpyHostToDevice);
 
-    CUDA_CHECK(cudaMemset(deviceBins, 0, NUM_BINS * sizeof(unsigned int)));
+    cudaMemset(deviceBins, 0, NUM_BINS * sizeof(unsigned int));
 
     int numBlocks = (inputLength + BLOCK_SIZE - 1) / BLOCK_SIZE;
     if (numBlocks > 65536) numBlocks = 65536;
@@ -155,14 +146,14 @@ int main(int argc, char **argv) {
     histogram_kernel<<<numBlocks, BLOCK_SIZE, NUM_BINS * sizeof(unsigned int)>>>(
         deviceInput, deviceBins, inputLength, NUM_BINS);
     
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaGetLastError();
+    cudaDeviceSynchronize();
     
     int convertBlocks = (NUM_BINS + BLOCK_SIZE - 1) / BLOCK_SIZE;
     convert_kernel<<<convertBlocks, BLOCK_SIZE>>>(deviceBins, NUM_BINS);
     
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaGetLastError();
+    cudaDeviceSynchronize();
     
     cudaEventRecord(stop);
     cudaEventSynchronize(stop);
@@ -172,7 +163,7 @@ int main(int argc, char **argv) {
     printf("GPU time: %f ms\n", gpu_time);
 
     memset(hostBins, 0, NUM_BINS * sizeof(unsigned int));
-    CUDA_CHECK(cudaMemcpy(hostBins, deviceBins, NUM_BINS * sizeof(unsigned int), cudaMemcpyDeviceToHost));
+    cudaMemcpy(hostBins, deviceBins, NUM_BINS * sizeof(unsigned int), cudaMemcpyDeviceToHost);
 
     int errors = 0;
     for (int i = 0; i < NUM_BINS; i++) {
