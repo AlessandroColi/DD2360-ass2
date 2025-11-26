@@ -5,15 +5,6 @@
 
 typedef float DataType;
 
-#define CUDA_CHECK(call) \
-{ \
-    cudaError_t error = call; \
-    if (error != cudaSuccess) { \
-        printf("CUDA Error: %s at %s:%d\n", cudaGetErrorString(error), __FILE__, __LINE__); \
-        exit(1); \
-    } \
-}
-
 __global__ void gemm(DataType *A, DataType *B, DataType *C, 
                      int numARows, int numAColumns, 
                      int numBRows, int numBColumns) {
@@ -32,51 +23,49 @@ __global__ void gemm(DataType *A, DataType *B, DataType *C,
 __global__ void tiled_gemm(DataType *A, DataType *B, DataType *C,
     int numARows, int numAColumns,
     int numBRows, int numBColumns,
-    int tileDim /*T*/) {
-extern __shared__ DataType shmem[];
-DataType *As = shmem;
-DataType *Bs = shmem + tileDim * tileDim;
+    int tileDim) {
+    extern __shared__ DataType shmem[];
+    DataType *As = shmem;
+    DataType *Bs = shmem + tileDim * tileDim;
 
-int tx = threadIdx.x;
-int ty = threadIdx.y;
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
 
-int row = blockIdx.y * tileDim + ty;
-int col = blockIdx.x * tileDim + tx;
+    int row = blockIdx.y * tileDim + ty;
+    int col = blockIdx.x * tileDim + tx;
 
-DataType sum = 0.0f;
+    DataType sum = 0.0f;
+    int K = numAColumns;
+    int numPhases = (K + tileDim - 1) / tileDim;
 
-int K = numAColumns;
+    for (int ph = 0; ph < numPhases; ++ph) {
+        int Acol = ph * tileDim + tx;
+        int Brow = ph * tileDim + ty;
 
-int numPhases = (K + tileDim - 1) / tileDim;
+        if (row < numARows && Acol < K) {
+            As[ty * tileDim + tx] = A[row * K + Acol];
+        } else {
+            As[ty * tileDim + tx] = 0.0f;
+        }
 
-for (int ph = 0; ph < numPhases; ++ph) {
-int Acol = ph * tileDim + tx;
-int Brow = ph * tileDim + ty;
+        if (Brow < K && col < numBColumns) {
+            Bs[ty * tileDim + tx] = B[Brow * numBColumns + col];
+        } else {
+            Bs[ty * tileDim + tx] = 0.0f;
+        }
 
-if (row < numARows && Acol < K) {
-As[ty * tileDim + tx] = A[row * K + Acol];
-} else {
-As[ty * tileDim + tx] = 0.0f;
-}
+        __syncthreads();
 
-if (Brow < K && col < numBColumns) {
-Bs[ty * tileDim + tx] = B[Brow * numBColumns + col];
-} else {
-Bs[ty * tileDim + tx] = 0.0f;
-}
+        for (int k = 0; k < tileDim; ++k) {
+            sum += As[ty * tileDim + k] * Bs[k * tileDim + tx];
+        }
 
-__syncthreads();
+        __syncthreads();
+    }
 
-for (int k = 0; k < tileDim; ++k) {
-sum += As[ty * tileDim + k] * Bs[k * tileDim + tx];
-}
-
-__syncthreads();
-}
-
-if (row < numARows && col < numBColumns) {
-C[row * numBColumns + col] = sum;
-}
+    if (row < numARows && col < numBColumns) {
+        C[row * numBColumns + col] = sum;
+    }
 }
 
 void gemm_cpu(DataType *A, DataType *B, DataType *C,
@@ -161,12 +150,12 @@ void run_test(int numARows, int numAColumns, int numBRows, int numBColumns) {
     printf("CPU time: %.3f ms\n", (cpu_end - cpu_start) * 1000);
     
     DataType *deviceA, *deviceB, *deviceC;
-    CUDA_CHECK(cudaMalloc(&deviceA, sizeA));
-    CUDA_CHECK(cudaMalloc(&deviceB, sizeB));
-    CUDA_CHECK(cudaMalloc(&deviceC, sizeC));
+    cudaMalloc(&deviceA, sizeA);
+    cudaMalloc(&deviceB, sizeB);
+    cudaMalloc(&deviceC, sizeC);
     
-    CUDA_CHECK(cudaMemcpy(deviceA, hostA, sizeA, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(deviceB, hostB, sizeB, cudaMemcpyHostToDevice));
+    cudaMemcpy(deviceA, hostA, sizeA, cudaMemcpyHostToDevice);
+    cudaMemcpy(deviceB, hostB, sizeB, cudaMemcpyHostToDevice);
     
     cudaEvent_t start, stop;
     cudaEventCreate(&start);
@@ -188,7 +177,7 @@ void run_test(int numARows, int numAColumns, int numBRows, int numBColumns) {
     print_matrix_if_small(hostC, numCRows, numCColumns);
     printf("timing: %.3f ms\n", gemm_time);
     
-    CUDA_CHECK(cudaMemcpy(hostC, deviceC, sizeC, cudaMemcpyDeviceToHost));
+    cudaMemcpy(hostC, deviceC, sizeC, cudaMemcpyDeviceToHost);
     
     if (verify_results(hostC, resultRef, numCRows * numCColumns)) {
         printf("Results match CPU ✓\n");
@@ -196,15 +185,14 @@ void run_test(int numARows, int numAColumns, int numBRows, int numBColumns) {
         printf("Results verification FAILED!\n");
     }   
     
-    int tileSizes[][2] = {{8, 8}, {16, 16}, {32, 32}};
+    // Tiled GEMM with different tile sizes
+    int tileSizes[] = {8, 16, 32};  // Square tiles only
     int numTileSizes = 3;
     
     for (int i = 0; i < numTileSizes; i++) {
-
-        int tileDim = tileSizes[i][0];
+        int tileDim = tileSizes[i];
     
-        printf("\nCUDA tiled_gemm with tile [%d x %d] result:\n",
-               tileDim, tileDim);
+        printf("\nCUDA tiled_gemm with tile [%d, %d] result:\n", tileDim, tileDim);
     
         dim3 tiledBlockDim(tileDim, tileDim);
         dim3 tiledGridDim((numBColumns + tileDim - 1) / tileDim,
@@ -226,7 +214,7 @@ void run_test(int numARows, int numAColumns, int numBRows, int numBColumns) {
         print_matrix_if_small(hostC, numCRows, numCColumns);
         printf("Timing: %.3f ms\n", tiled_time);
     
-        CUDA_CHECK(cudaMemcpy(hostC, deviceC, sizeC, cudaMemcpyDeviceToHost));
+        cudaMemcpy(hostC, deviceC, sizeC, cudaMemcpyDeviceToHost);
     
         if (verify_results(hostC, resultRef, numCRows * numCColumns)) {
             printf("Results match CPU ✓\n");
